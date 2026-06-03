@@ -16,6 +16,7 @@ HOME_SHORTCUT="/home/run_demo.sh"
 PC_IP="${1:-192.168.1.2}"
 DEMO_PORT="${2:-1234}"
 SENSOR_PARAM="imx415_mipi_attr.hex"
+TIME_SYNC_FILE="${PROJECT_DIR}/pc_tools/time_sync.txt"
 
 set -e
 
@@ -84,6 +85,49 @@ copy_sensor_param()
     cp "${PROJECT_DIR}/lib/${SENSOR_PARAM}" "/home/${SENSOR_PARAM}"
 }
 
+sync_time_from_pc()
+{
+    PC_TIME_TEXT=""
+    PC_TIME_BUSYBOX=""
+    PC_TIME_EPOCH=""
+
+    if [ ! -f "${TIME_SYNC_FILE}" ]; then
+        log "time sync file not found, skip auto time sync"
+        log "start PC helper first if you want automatic standard time"
+        return 0
+    fi
+
+    {
+        read PC_TIME_TEXT
+        read PC_TIME_BUSYBOX
+        read PC_TIME_EPOCH
+    } < "${TIME_SYNC_FILE}"
+
+    if [ -z "${PC_TIME_TEXT}" ]; then
+        log "time sync file is empty, skip auto time sync"
+        return 0
+    fi
+
+    log "sync board time from PC: ${PC_TIME_TEXT}"
+    if date -s "${PC_TIME_TEXT}" >/dev/null 2>&1; then
+        log "board time: $(date)"
+        return 0
+    fi
+
+    if [ -n "${PC_TIME_BUSYBOX}" ] && date -s "${PC_TIME_BUSYBOX}" >/dev/null 2>&1; then
+        log "board time: $(date)"
+        return 0
+    fi
+
+    if [ -n "${PC_TIME_EPOCH}" ] && date -s "@${PC_TIME_EPOCH}" >/dev/null 2>&1; then
+        log "board time: $(date)"
+        return 0
+    fi
+
+    log "auto time sync failed, continue with current board time: $(date)"
+    return 0
+}
+
 prepare_gpio_lab()
 {
     if [ ! -f "${PROJECT_DIR}/gpio_lab/fh_gpio_lab.ko" ]; then
@@ -128,6 +172,7 @@ install_home_shortcut
 stop_old_demo
 load_drivers
 copy_sensor_param
+sync_time_from_pc
 prepare_gpio_lab
 start_demo
 

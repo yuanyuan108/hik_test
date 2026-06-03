@@ -18,6 +18,9 @@ __pycache__/
 # 运行时录像文件
 *.h264
 /pc_tools/pc_records/
+pc_tools/**/pc_records/
+/pc_tools/time_sync.txt
+/pc_tools/time_sync.txt.tmp
 
 # 临时备份文件
 *.bak

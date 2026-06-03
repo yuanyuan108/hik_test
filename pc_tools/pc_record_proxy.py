@@ -20,6 +20,7 @@ from datetime import datetime
 
 
 CMD_MAGIC = "FH8862_PC_RECORD"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def enable_reuse(sock):
@@ -68,6 +69,22 @@ def close_record(record_fp, record_path):
         print("[pc_record] saved:", record_path)
 
 
+def write_time_sync_file(path):
+    """把PC当前时间写给板卡启动脚本使用。"""
+    now = datetime.now()
+    text_time = now.strftime("%Y-%m-%d %H:%M:%S")
+    busybox_time = now.strftime("%Y.%m.%d-%H:%M:%S")
+    epoch_time = str(int(time.time()))
+    tmp_path = path + ".tmp"
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(tmp_path, "w", encoding="ascii") as fp:
+        fp.write(text_time + "\n")
+        fp.write(busybox_time + "\n")
+        fp.write(epoch_time + "\n")
+    os.replace(tmp_path, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description="FH8862 PC端60秒录像代理")
     parser.add_argument("--bind-ip", default="0.0.0.0", help="监听IP，默认监听所有网卡")
@@ -76,7 +93,9 @@ def main():
     parser.add_argument("--preview-port", type=int, default=1235, help="转发给VLC的目标端口")
     parser.add_argument("--cmd-port", type=int, default=56789, help="GPIO25控制命令端口")
     parser.add_argument("--duration", type=int, default=60, help="默认录像秒数")
-    parser.add_argument("--save-dir", default=os.path.join("pc_tools", "pc_records"), help="录像保存目录")
+    parser.add_argument("--save-dir", default=os.path.join(SCRIPT_DIR, "pc_records"), help="录像保存目录")
+    parser.add_argument("--time-file", default=os.path.join(SCRIPT_DIR, "time_sync.txt"), help="写给板卡的自动校时文件")
+    parser.add_argument("--time-interval", type=float, default=1.0, help="自动校时文件刷新间隔，单位秒")
     args = parser.parse_args()
 
     stream_sock = bind_udp(args.stream_port, args.bind_ip)
@@ -87,15 +106,21 @@ def main():
     record_fp = None
     record_path = ""
     record_until = 0.0
+    next_time_write = 0.0
 
     print("[pc_record] stream listen :{} -> VLC udp://@:{}".format(args.stream_port, args.preview_port))
     print("[pc_record] command listen :{}".format(args.cmd_port))
     print("[pc_record] save dir:", os.path.abspath(args.save_dir))
+    print("[pc_record] time sync file:", os.path.abspath(args.time_file))
     print("[pc_record] waiting for GPIO25 command...")
 
     try:
         while True:
             now = time.monotonic()
+            if now >= next_time_write:
+                write_time_sync_file(args.time_file)
+                next_time_write = now + args.time_interval
+
             if record_fp and now >= record_until:
                 close_record(record_fp, record_path)
                 record_fp = None
