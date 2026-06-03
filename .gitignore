@@ -1,0 +1,29 @@
+# 编译生成的可执行文件
+/demo
+/gpio_lab/key_led_app
+
+# C/内核模块编译中间文件
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+*.order
+Module.symvers
+modules.order
+.tmp_versions/
+
+# 运行时录像文件
+*.h264
+
+# 临时备份文件
+*.bak
+*.bak_*
+*~
+
+# Source Insight 工程索引和本地缓存
+/E11_demo.si4project/
+
+# Codex/Agent 本地会话缓存
+/.agents/
+/.codex/
