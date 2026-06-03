@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 
 #include "fh_system_mpi.h"
 #include "fh_vpu_mpi.h"
@@ -66,8 +69,13 @@ struct isp_sensor_if sensor_func;
 #define GPIO_LAB_DEV "/dev/fh_gpio_lab"
 #define STREAM_LED_GPIO 43
 #define STREAM_LED_BLINK_US 500000
-#define RECORD_KEY_MASK (1 << 0)
+#define DEVICE_RECORD_KEY_MASK (1 << 0)
+#define PC_RECORD_KEY_MASK (1 << 1)
 #define KEY_POLL_US 50000
+#define PC_RECORD_CMD_PORT 56789
+#define PC_RECORD_DURATION_SEC 60
+#define PC_RECORD_LED_TICKS ((PC_RECORD_DURATION_SEC * 1000000) / STREAM_LED_BLINK_US)
+#define PC_RECORD_CMD_MAGIC "FH8862_PC_RECORD"
 
 /*
  * OSD中文字库使用GB2312编码。源码文件通常是UTF-8，直接写中文可能乱码，
@@ -92,6 +100,9 @@ static pthread_t g_stream_led_thread;
 static volatile int g_key_control_stop = 0;
 static int g_key_control_running = 0;
 static pthread_t g_key_control_thread;
+static char g_pc_record_ip[32] = {0};
+static unsigned int g_pc_record_stream_port = 1234;
+static volatile int g_pc_record_led_ticks = 0;
 
 #define GROUP_ID 0 
 
@@ -729,6 +740,76 @@ static int sample_stream_led_set(int on)
 	return 0;
 }
 
+static int sample_pc_record_is_recording(void)
+{
+	return g_pc_record_led_ticks > 0;
+}
+
+static void sample_pc_record_led_tick(void)
+{
+	if (g_pc_record_led_ticks > 0)
+	{
+		g_pc_record_led_ticks--;
+	}
+}
+
+static void sample_pc_record_led_start(void)
+{
+	g_pc_record_led_ticks = PC_RECORD_LED_TICKS;
+}
+
+static int sample_pc_record_send_cmd(void)
+{
+	int fd;
+	int len;
+	int ret;
+	char cmd[128];
+	struct sockaddr_in addr;
+
+	if (g_pc_record_ip[0] == 0)
+	{
+		printf("Warning: PC record target IP is empty\n");
+		return -1;
+	}
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+	{
+		printf("Warning: create PC record UDP socket failed\n");
+		return -1;
+	}
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(PC_RECORD_CMD_PORT);
+	addr.sin_addr.s_addr = inet_addr(g_pc_record_ip);
+	if (addr.sin_addr.s_addr == INADDR_NONE)
+	{
+		printf("Warning: invalid PC record target IP %s\n", g_pc_record_ip);
+		close(fd);
+		return -1;
+	}
+
+	/*
+	 * 板卡不能直接操作PC磁盘，所以这里只发一个很小的UDP控制命令。
+	 * PC端脚本收到FH8862_PC_RECORD后，再在PC上保存60秒视频文件。
+	 */
+	len = snprintf(cmd, sizeof(cmd), "%s duration=%d stream_port=%u",
+			PC_RECORD_CMD_MAGIC, PC_RECORD_DURATION_SEC, g_pc_record_stream_port);
+
+	ret = sendto(fd, cmd, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+	close(fd);
+	if (ret != len)
+	{
+		printf("Warning: send PC record command failed, ret=%d\n", ret);
+		return -1;
+	}
+
+	printf("PC record command sent to %s:%d, duration %d seconds\n",
+			g_pc_record_ip, PC_RECORD_CMD_PORT, PC_RECORD_DURATION_SEC);
+	return 0;
+}
+
 static int sample_stream_led_open(void)
 {
 	g_stream_led_fd = open(GPIO_LAB_DEV, O_RDWR);
@@ -749,14 +830,15 @@ static FH_VOID *sample_stream_led_blink_proc(FH_VOID *arg)
 
 	while (!g_stream_led_stop)
 	{
-		if (dmc_record_is_recording())
+		if (dmc_record_is_recording() || sample_pc_record_is_recording())
 		{
 			/*
-			 * 设备端正在录1分钟视频时，GPIO43保持常亮。
-			 * 录像模块录满60秒后会把状态改为stopped，下一轮会自动恢复闪烁。
+			 * 设备端或PC端正在录1分钟视频时，GPIO43保持常亮。
+			 * 设备端录像状态来自录像模块；PC端录像状态来自本地60秒倒计时。
 			 */
 			on = 1;
 			sample_stream_led_set(1);
+			sample_pc_record_led_tick();
 		}
 		else
 		{
@@ -802,7 +884,9 @@ static FH_VOID *sample_key_control_proc(FH_VOID *arg)
 	while (!g_key_control_stop)
 	{
 		int ret;
-		int key_pressed;
+		int device_record_pressed;
+		int pc_record_pressed;
+		int need_debounce = 0;
 
 		ret = read(g_stream_led_fd, &key_mask, sizeof(key_mask));
 		if (ret != sizeof(key_mask))
@@ -813,15 +897,31 @@ static FH_VOID *sample_key_control_proc(FH_VOID *arg)
 
 		/*
 		 * fh_gpio_lab驱动返回按键位图：
-		 * bit0对应GPIO24。这里检测“上一次没按，这一次按下”的边沿。
+		 * bit0对应GPIO24，bit1对应GPIO25。
+		 * 这里检测“上一次没按，这一次按下”的边沿，避免一直按住时重复触发。
 		 */
-		key_pressed = (key_mask & RECORD_KEY_MASK) && !(last_key_mask & RECORD_KEY_MASK);
-		if (key_pressed)
+		device_record_pressed = (key_mask & DEVICE_RECORD_KEY_MASK) && !(last_key_mask & DEVICE_RECORD_KEY_MASK);
+		if (device_record_pressed)
 		{
 			printf("GPIO24 key pressed, start device record\n");
 			dmc_record_start();
+			need_debounce = 1;
+		}
 
-			/* 简单防抖，避免一次按键抖动触发多次录像。 */
+		pc_record_pressed = (key_mask & PC_RECORD_KEY_MASK) && !(last_key_mask & PC_RECORD_KEY_MASK);
+		if (pc_record_pressed)
+		{
+			printf("GPIO25 key pressed, ask PC to record\n");
+			if (sample_pc_record_send_cmd() == 0)
+			{
+				sample_pc_record_led_start();
+			}
+			need_debounce = 1;
+		}
+
+		/* 简单防抖，避免一次按键抖动触发多次动作。 */
+		if (need_debounce)
+		{
 			usleep(200 * 1000);
 		}
 
@@ -896,6 +996,13 @@ int main(int argc, char *argv[])
 
     dst_ip = argc > 1 ? argv[1] : NULL;
     port   = argc > 2 ? strtol(argv[2], NULL, 0) : 1234;
+
+	if (dst_ip != NULL && *dst_ip != 0)
+	{
+		strncpy(g_pc_record_ip, dst_ip, sizeof(g_pc_record_ip) - 1);
+		g_pc_record_ip[sizeof(g_pc_record_ip) - 1] = 0;
+		g_pc_record_stream_port = port;
+	}
 
 	sample_stream_led_open();
 

@@ -12,9 +12,12 @@
 Module.symvers
 modules.order
 .tmp_versions/
+__pycache__/
+*.pyc
 
 # 运行时录像文件
 *.h264
+/pc_tools/pc_records/
 
 # 临时备份文件
 *.bak
