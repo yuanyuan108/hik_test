@@ -728,7 +728,12 @@ static void *network_send_proc(void *arg)
                 {
                     printf("ERROR: libpes send(%d) failed,%d\n", pkt->len, ret);
                 }
-				#if 1
+				/*
+				 * 调试代码默认关闭。
+				 * 这里如果打开，会在板卡/home目录持续生成h264.ps，长时间运行容易写满文件系统，
+				 * 进而拖慢甚至卡死实时推流链路。
+				 */
+				#if 0
 
 				if(ps_file == NULL)
 				{
